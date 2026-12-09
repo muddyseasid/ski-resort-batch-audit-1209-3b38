@@ -45,6 +45,10 @@ class DecisionAuditRecord:
     metrics: RankingQualityMetrics
     decision_hash: str
     created_at_utc: str
+    quota_checksum: str = ""
+    lift_checksum: str = ""
+    plan_checksum: str = ""
+    pinned_at_utc: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +56,10 @@ class DecisionAuditRecord:
             "request_id": self.request_id,
             "quota_version": self.quota_version,
             "lift_version": self.lift_version,
+            "quota_checksum": self.quota_checksum,
+            "lift_checksum": self.lift_checksum,
+            "plan_checksum": self.plan_checksum,
+            "pinned_at_utc": self.pinned_at_utc,
             "pass_intent": self.pass_intent,
             "skill_tier": self.skill_tier,
             "status_code": self.status_code,

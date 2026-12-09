@@ -38,5 +38,9 @@
   "lift_fence": {
     "max_queue_wait_min": 35,
     "min_open_lift_ratio": 0.25
+  },
+  "microbatch_planner": {
+    "default_micro_batch_size": 4,
+    "isolation_basis": "SNOW_REGION"
   }
 }

@@ -20,10 +20,11 @@ API_ENDPOINTS: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/features/mix", "owner": "slope_feature_mixer", "desc": "Extract batch-invariant features + OOD check"},
     {"method": "POST", "path": "/api/v1/rank/intent", "owner": "pass_intent_ranker", "desc": "Fine-rank resorts with IPS and free-energy OOD gate"},
     {"method": "POST", "path": "/api/v1/snowpack/decay", "owner": "snowpack_decay_eval", "desc": "Compute melt exponential decay and night urgency"},
-    {"method": "POST", "path": "/api/v1/rank/execute", "owner": "pipeline", "desc": "Execute full M1..M7 ski ranking and persist WAL audit"},
+    {"method": "POST", "path": "/api/v1/rank/execute", "owner": "pipeline", "desc": "Execute per-item M1..M7 ski ranking over region-isolated micro-batches and persist WAL audit"},
     {"method": "GET", "path": "/api/v1/quotas/active", "owner": "resort_slot_ledger", "desc": "Fetch active tier quota shares and largest-remainder plan"},
     {"method": "POST", "path": "/api/v1/quotas/publish", "owner": "resort_slot_ledger", "desc": "Update quota policy with optimistic lock (409 on stale)"},
     {"method": "POST", "path": "/api/v1/lifts/publish", "owner": "lift_capacity_fence", "desc": "Update lift safety fence rules with optimistic lock"},
+    {"method": "GET", "path": "/api/v1/microbatches/manifests", "owner": "microbatch_planner", "desc": "Read back micro-batch composition, pinned versions, and isolation basis"},
     {"method": "GET", "path": "/api/v1/audit/entries", "owner": "ski_decision_audit", "desc": "Query persisted ski ranking audit logs"},
 )
 
@@ -101,6 +102,14 @@ class SkiRankHandler(BaseHTTPRequestHandler):
             self._reply(HTTPStatus.OK, {"count": len(recs), "entries": [r.to_dict() for r in recs]})
             return
 
+        if parsed.path == "/api/v1/microbatches/manifests":
+            qs = parse_qs(parsed.query)
+            req_id = qs.get("request_id", [None])[0]
+            limit = int(qs.get("limit", ["50"])[0])
+            recs = self.runner.micro_planner.fetch_manifests(request_id=req_id, limit=limit)
+            self._reply(HTTPStatus.OK, {"count": len(recs), "manifests": [r.to_dict() for r in recs]})
+            return
+
         self._reply(HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": parsed.path})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -157,6 +166,7 @@ class SkiRankHandler(BaseHTTPRequestHandler):
                 top_k=int(body.get("top_k", 6)),
                 relevant_resorts=body.get("relevant_resorts", ()),
                 persist_audit=bool(body.get("persist_audit", True)),
+                micro_batch_size=(int(body["micro_batch_size"]) if body.get("micro_batch_size") is not None else None),
             )
             self._reply(HTTPStatus.OK, res)
             return

@@ -9,13 +9,14 @@ from pathlib import Path
 import sys
 from typing import Any, Sequence
 
-from .core import QuotaVersionConflict, ResortStateDB, read_json_doc
+from .core import QuotaVersionConflict, ResortStateDB, read_json_doc, utc_now_iso
 from .lift_capacity_fence import LiftCapacityFenceService, ResortTelemetry
+from .microbatch_planner import MicroBatchPlannerService, RequestRuleContext
 from .pass_intent_ranker import PassIntentRankerService
 from .piste_tier_diversify import DiversifiedSlate, PisteTierDiversifyService
 from .resort_slot_ledger import ResortSlotLedgerService
 from .ski_decision_audit import SkiDecisionAuditService
-from .slope_feature_mixer import SkiQueryContext, SlopeFeatureMixerService
+from .slope_feature_mixer import SkiQueryContext, SlopeFeatureBatch, SlopeFeatureMixerService
 from .snowpack_decay_eval import SnowpackDecayEvalService
 
 
@@ -36,7 +37,7 @@ def locate_runtime_files(
 
 
 class SkiRankPipelineRunner:
-    """Orchestrates all 7 ski resort ranking subpackages over SQLite WAL."""
+    """Orchestrates all 8 ski resort ranking subpackages over SQLite WAL."""
 
     def __init__(self, db_path: str | Path, policy_path: str | Path, seed_path: str | Path) -> None:
         self.db = ResortStateDB(db_path)
@@ -49,6 +50,7 @@ class SkiRankPipelineRunner:
         self.intent_ranker = PassIntentRankerService(self.policy_cfg.get("intent_ranker"))
         self.snowpack_eval = SnowpackDecayEvalService(self.policy_cfg.get("snowpack_decay"))
         self.diversifier = PisteTierDiversifyService(self.policy_cfg.get("piste_diversify"))
+        self.micro_planner = MicroBatchPlannerService(self.db, self.policy_cfg.get("microbatch_planner"))
         self.audit_svc = SkiDecisionAuditService(self.db)
 
         default_shares = seed_doc.get(
@@ -79,9 +81,22 @@ class SkiRankPipelineRunner:
         custom_resorts: Sequence[dict[str, Any]] | None = None,
         relevant_resorts: Sequence[str] = (),
         persist_audit: bool = True,
+        micro_batch_size: int | None = None,
     ) -> dict[str, Any]:
+        # ---- Rule versions are pinned once at request start. A midday publish or
+        # rollback after this point must never change the in-flight recommendation. ----
         quota_snap = self.slot_ledger.active_policy()
         lift_snap = self.lift_fence.current_snapshot()
+        pinned_at = utc_now_iso()
+        rule_ctx = RequestRuleContext(
+            request_id=request_id,
+            quota_version=quota_snap.version,
+            quota_checksum=quota_snap.checksum,
+            lift_version=lift_snap.version,
+            lift_checksum=lift_snap.checksum,
+            pinned_at_utc=pinned_at,
+        )
+
         resorts = (
             tuple(ResortTelemetry.from_dict(r) for r in custom_resorts)
             if custom_resorts is not None
@@ -96,8 +111,53 @@ class SkiRankPipelineRunner:
             top_k=top_k,
         )
 
-        feat_batch = self.feature_mixer.build_batch(resorts, ctx)
-        fine_outcome = self.intent_ranker.rank(feat_batch.frames, resorts_by_id, ctx)
+        # ---- System-decided, region-isolated micro-batch plan + execution sheet. ----
+        micro_plan = self.micro_planner.plan(
+            request_id=request_id,
+            resorts=resorts,
+            rule_ctx=rule_ctx,
+            micro_batch_size=micro_batch_size,
+        )
+        manifest_record = None
+        if persist_audit:
+            manifest_record = self.micro_planner.persist_manifest(micro_plan, rule_ctx)
+
+        # ---- Per-micro-batch feature extraction and per-item scoring. Batch size,
+        # padding, or out-of-order return cannot change an item's score or admission. ----
+        all_frames = []
+        per_item_scores = []
+        ood_rejections: list[dict[str, Any]] = []
+        for batch in micro_plan.batches:
+            batch_resorts = [resorts_by_id[item.resort_id] for item in batch.items]
+            feat_batch = self.feature_mixer.build_batch(batch_resorts, ctx)
+            all_frames.extend(feat_batch.frames)
+            ood_rejections.extend(feat_batch.ood_rejections)
+            per_item_scores.extend(
+                self.intent_ranker.score_items(feat_batch.frames, resorts_by_id, ctx)
+            )
+
+        # Reassemble by stable request-global ordinal so shuffled micro-batch returns
+        # still reproduce the canonical input order.
+        frame_by_id = {f.resort_id: f for f in all_frames}
+        ordered_frames = [frame_by_id[r.resort_id] for r in resorts if r.resort_id in frame_by_id]
+        valid_frames = [f for f in ordered_frames if not f.ood_rejected]
+        if not resorts:
+            feature_status = "EMPTY_RESORT_INPUT"
+        elif not valid_frames:
+            feature_status = "ALL_OOD_REJECTED"
+        else:
+            feature_status = "OK"
+        feat_batch_view = SlopeFeatureBatch(
+            status_code=feature_status,
+            frames=tuple(ordered_frames),
+            ood_rejections=tuple(ood_rejections),
+        )
+
+        # One request-level softmax over the full candidate set; per-item admission
+        # verdicts were already fixed against the per-item logit baseline.
+        fine_outcome = self.intent_ranker.assemble_outcome(per_item_scores)
+
+        # Lift fence is evaluated against the pinned snapshot, never a newer one.
         lift_decisions = self.lift_fence.evaluate_all(resorts, lift_snap, night_preference=night_preference)
         decay_batch = self.snowpack_eval.evaluate(
             fine_candidates=fine_outcome.candidates,
@@ -119,7 +179,7 @@ class SkiRankPipelineRunner:
             )
         else:
             slate = DiversifiedSlate(
-                status_code=decay_batch.status_code if feat_batch.status_code == "OK" else feat_batch.status_code,
+                status_code=decay_batch.status_code if feat_batch_view.status_code == "OK" else feat_batch_view.status_code,
                 quota_version=quota_snap.version,
                 requested_top_k=top_k,
                 target_quotas=self.slot_ledger.compute_quotas(0, quota_snap).quotas_by_tier,
@@ -130,7 +190,7 @@ class SkiRankPipelineRunner:
 
         rejected: list[dict[str, Any]] = [
             {"resort_id": rej["resort_id"], "reason": rej["reason"], "stage": "slope_feature_mixer"}
-            for rej in feat_batch.ood_rejections
+            for rej in ood_rejections
         ]
         for closed in decay_batch.closed_resorts:
             rejected.append(dict(closed))
@@ -146,13 +206,20 @@ class SkiRankPipelineRunner:
                 slate=slate,
                 rejected_resorts=rejected,
                 relevant_resorts=relevant_resorts,
+                quota_checksum=quota_snap.checksum,
+                lift_checksum=lift_snap.checksum,
+                plan_checksum=micro_plan.plan_checksum,
+                pinned_at_utc=pinned_at,
             )
 
         return {
             "request_id": request_id,
             "quota_version": quota_snap.version,
             "lift_version": lift_snap.version,
-            "features": feat_batch.to_dict(),
+            "rule_context": rule_ctx.to_dict(),
+            "micro_batch_plan": micro_plan.to_dict(),
+            "manifest": manifest_record.to_dict() if manifest_record else None,
+            "features": feat_batch_view.to_dict(),
             "fine_rank": fine_outcome.to_dict(),
             "snowpack": decay_batch.to_dict(),
             "final_slate": slate.to_dict(),
@@ -175,6 +242,7 @@ class SkiRankPipelineRunner:
                     custom_resorts=c.get("custom_resorts"),
                     relevant_resorts=c.get("relevant_resorts", ()),
                     persist_audit=True,
+                    micro_batch_size=c.get("micro_batch_size"),
                 )
             )
         return {
@@ -204,6 +272,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p_rank.add_argument("--month", type=int, default=12)
     p_rank.add_argument("--night", action="store_true")
     p_rank.add_argument("--top-k", type=int, default=6)
+    p_rank.add_argument("--micro-batch-size", type=int, default=None, help="System micro-batch cap; region isolation always enforced")
 
     p_pub = sub.add_parser("publish-quota", help="Optimistically publish new tier quota shares")
     p_pub.add_argument("--input", required=True)
@@ -248,6 +317,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             season_month=args.month,
             night_preference=args.night,
             top_k=args.top_k,
+            micro_batch_size=args.micro_batch_size,
         )
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0

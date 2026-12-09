@@ -27,6 +27,10 @@ class SkiDecisionAuditService:
         slate: DiversifiedSlate,
         rejected_resorts: Sequence[dict[str, Any]],
         relevant_resorts: Sequence[str] = (),
+        quota_checksum: str = "",
+        lift_checksum: str = "",
+        plan_checksum: str = "",
+        pinned_at_utc: str = "",
     ) -> DecisionAuditRecord:
         return self._store.write_entry(
             request_id=request_id,
@@ -37,6 +41,10 @@ class SkiDecisionAuditService:
             slate=slate,
             rejected_resorts=rejected_resorts,
             relevant_resorts=relevant_resorts,
+            quota_checksum=quota_checksum,
+            lift_checksum=lift_checksum,
+            plan_checksum=plan_checksum,
+            pinned_at_utc=pinned_at_utc,
         )
 
     def fetch_history(self, request_id: str | None = None, limit: int = 50) -> list[DecisionAuditRecord]:

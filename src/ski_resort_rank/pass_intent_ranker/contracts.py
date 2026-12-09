@@ -18,6 +18,7 @@ class FineRankCandidate:
     ood_rejected: bool
     ood_reason: str
     rank: int
+    admission_baseline: str = "PER_ITEM_LOGIT"
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -30,6 +31,33 @@ class FineRankCandidate:
             "ood_rejected": self.ood_rejected,
             "ood_reason": self.ood_reason,
             "rank": self.rank,
+            "admission_baseline": self.admission_baseline,
+        }
+
+
+@dataclass(frozen=True)
+class PerItemIntentScore:
+    """Per-resort score computed against a fixed per-item baseline, independent of batch-mates."""
+
+    resort_id: str
+    raw_logit: float
+    calibrated_score: float
+    ips_weight: float
+    ips_adjusted_ctr: float
+    item_admitted: bool
+    admission_reason: str
+    admission_baseline: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "resort_id": self.resort_id,
+            "raw_logit": round(self.raw_logit, 6),
+            "calibrated_score": round(self.calibrated_score, 6),
+            "ips_weight": round(self.ips_weight, 6),
+            "ips_adjusted_ctr": round(self.ips_adjusted_ctr, 6),
+            "item_admitted": self.item_admitted,
+            "admission_reason": self.admission_reason,
+            "admission_baseline": self.admission_baseline,
         }
 
 
@@ -42,6 +70,7 @@ class FineRankOutcome:
     max_raw_logit: float
     free_energy: float
     candidates: tuple[FineRankCandidate, ...] = field(default_factory=tuple)
+    free_energy_gate_triggered: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -49,5 +78,6 @@ class FineRankOutcome:
             "decision_label": self.decision_label,
             "max_raw_logit": round(self.max_raw_logit, 6),
             "free_energy": round(self.free_energy, 6),
+            "free_energy_gate_triggered": self.free_energy_gate_triggered,
             "candidates": [c.to_dict() for c in self.candidates],
         }

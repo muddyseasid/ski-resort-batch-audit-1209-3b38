@@ -114,10 +114,37 @@ class ResortStateDB:
                     created_at_utc TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_ski_audit_req ON ski_decision_audit_log(request_id);
+                CREATE TABLE IF NOT EXISTS micro_batch_manifests (
+                    manifest_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id TEXT NOT NULL,
+                    plan_checksum TEXT NOT NULL,
+                    quota_version INTEGER NOT NULL,
+                    quota_checksum TEXT NOT NULL,
+                    lift_version INTEGER NOT NULL,
+                    lift_checksum TEXT NOT NULL,
+                    micro_batch_size INTEGER NOT NULL,
+                    total_items INTEGER NOT NULL,
+                    region_count INTEGER NOT NULL,
+                    isolation_basis TEXT NOT NULL,
+                    plan_json TEXT NOT NULL,
+                    created_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_micro_manifest_req ON micro_batch_manifests(request_id);
                 """
             )
+            self._ensure_column(conn, "ski_decision_audit_log", "quota_checksum", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "ski_decision_audit_log", "lift_checksum", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "ski_decision_audit_log", "plan_checksum", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(conn, "ski_decision_audit_log", "pinned_at_utc", "TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl_type: str) -> None:
+        """Add a column to a legacy database when missing (SQLite has no ADD COLUMN IF NOT EXISTS)."""
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table});").fetchall()}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type};")
 
     @contextmanager
     def run_locked_transaction(self) -> Iterator[sqlite3.Connection]:

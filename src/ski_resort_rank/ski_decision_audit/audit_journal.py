@@ -83,6 +83,10 @@ class SkiAuditLedgerStore:
         slate: DiversifiedSlate,
         rejected_resorts: Sequence[dict[str, Any]],
         relevant_resorts: Sequence[str] = (),
+        quota_checksum: str = "",
+        lift_checksum: str = "",
+        plan_checksum: str = "",
+        pinned_at_utc: str = "",
     ) -> DecisionAuditRecord:
         metrics = calculate_ranking_metrics(slate, len(rejected_resorts), relevant_resorts)
         ranked_dicts = tuple(item.to_dict() for item in slate.items)
@@ -96,9 +100,10 @@ class SkiAuditLedgerStore:
                 INSERT INTO ski_decision_audit_log (
                     request_id, quota_version, lift_version, pass_intent, skill_tier,
                     status_code, ranked_json, rejected_json, conservation_ok,
-                    metrics_json, decision_hash, created_at_utc
+                    metrics_json, decision_hash, created_at_utc,
+                    quota_checksum, lift_checksum, plan_checksum, pinned_at_utc
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     request_id,
@@ -113,6 +118,10 @@ class SkiAuditLedgerStore:
                     json.dumps(metrics.to_dict(), ensure_ascii=False, sort_keys=True),
                     decision_hash,
                     now,
+                    quota_checksum,
+                    lift_checksum,
+                    plan_checksum,
+                    pinned_at_utc,
                 ),
             )
             audit_id = int(cur.lastrowid)
@@ -131,6 +140,10 @@ class SkiAuditLedgerStore:
             metrics=metrics,
             decision_hash=decision_hash,
             created_at_utc=now,
+            quota_checksum=quota_checksum,
+            lift_checksum=lift_checksum,
+            plan_checksum=plan_checksum,
+            pinned_at_utc=pinned_at_utc,
         )
 
     def read_entries(self, request_id: str | None = None, limit: int = 50) -> list[DecisionAuditRecord]:
@@ -142,7 +155,8 @@ class SkiAuditLedgerStore:
                 f"""
                 SELECT audit_id, request_id, quota_version, lift_version, pass_intent, skill_tier,
                        status_code, ranked_json, rejected_json, conservation_ok,
-                       metrics_json, decision_hash, created_at_utc
+                       metrics_json, decision_hash, created_at_utc,
+                       quota_checksum, lift_checksum, plan_checksum, pinned_at_utc
                 FROM ski_decision_audit_log
                 {sql_where}
                 ORDER BY audit_id DESC
@@ -177,6 +191,10 @@ class SkiAuditLedgerStore:
                     metrics=metrics,
                     decision_hash=str(row["decision_hash"]),
                     created_at_utc=str(row["created_at_utc"]),
+                    quota_checksum=str(row["quota_checksum"]),
+                    lift_checksum=str(row["lift_checksum"]),
+                    plan_checksum=str(row["plan_checksum"]),
+                    pinned_at_utc=str(row["pinned_at_utc"]),
                 )
             )
         return records
